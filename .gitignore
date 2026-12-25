@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+data/
+09_update_student_identities_PRIVATE.sql
+*Login_Credentials*.txt
+demo_login_credentials.txt
