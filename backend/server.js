@@ -9,12 +9,39 @@ const requestContext = new AsyncLocalStorage();
 let requestSequence = 0;
 
 const app = express();
+const path = require('node:path');
+const fs = require('node:fs');
+// Hosted mode cannot be disabled by changing a request header.
+const hosted = process.env.RENDER === 'true' || process.env.NODE_ENV === 'production' ||
+  process.env.UNIHUB_PREVIEW === 'true';
+const dist = path.resolve(__dirname, '../frontend/dist');
+const demoPassword = process.env.DEMO_PASSWORD || '';
+const demoStudent = Object.freeze({ userId: 1, loginName: 'st001', role: 'STUDENT',
+  studentId: 'ST001', facultyId: null });
+if (hosted) {
+  if (demoPassword.length < 16 || demoPassword.length > 128)
+    throw new Error('Set a new DEMO_PASSWORD (16 to 128 characters) in the hosting environment.');
+  if (!fs.existsSync(path.join(dist, 'index.html'))) throw new Error('Build frontend/dist first.');
+  app.disable('x-powered-by');
+  if (process.env.RENDER === 'true') app.set('trust proxy', 1);
+  app.use((req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Frame-Options', 'DENY');
+    next();
+  });
+}
+const previewPaths = new Set([
+  'GET /health', 'POST /auth/login', 'GET /auth/me', 'POST /auth/logout',
+  'GET /access/student', 'GET /student/profile', 'GET /student/dashboard',
+  'GET /student/courses', 'GET /student/attendance', 'GET /student/results',
+  'GET /student/timetable', 'POST /student/attendance-planner'
+]);
 const scrypt = promisify(crypto.scrypt);
 const sessions = new Map();
 const attempts = new Map();
 const SESSION_MS = 60 * 60 * 1000;
 const COOKIE = 'unihub_session';
-const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: false, path: '/' };
+const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: hosted, path: '/' };
 const dummyHash = 'scrypt$' + '00'.repeat(16) + '$' + '00'.repeat(64);
 // Timing only: never log request bodies, query parameters, SQL binds or credentials.
 app.use((req, res, next) => {
@@ -30,6 +57,16 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: '16kb' }));
 app.use('/api', (req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+
+if (hosted) {
+  app.use('/api', (req, res, next) => {
+    const key = req.method + ' ' + req.path;
+    if (previewPaths.has(key)) return next();
+    if (key === 'GET /student/resources') return requireAuth(req, res, () =>
+      res.json({ success: true, data: [] }));
+    return res.status(403).json({ success: false, message: 'Unavailable in this student preview.' });
+  });
+}
 
 async function query(sql, binds = {}) {
   const start = performance.now();
@@ -99,6 +136,11 @@ async function requireAuth(req, res, next) {
       if (token) sessions.delete(token);
       return res.status(401).json({ success: false, message: 'Login required' });
     }
+    if (hosted) {
+      if (!session.preview) return res.status(401).json({ success: false, message: 'Login required' });
+      req.user = demoStudent;
+      return next();
+    }
     const rows = await query(`SELECT user_id, login_name, user_role, student_id, faculty_id
       FROM users WHERE user_id = :id AND is_active = 'Y'`, { id: session.userId });
     if (!rows.length) {
@@ -112,9 +154,13 @@ function requireRole(...roles) {
   return (req, res, next) => roles.includes(req.user?.role) ? next() :
     res.status(403).json({ success: false, message: 'Access denied for this role' });
 }
-app.get('/', (req, res) => res.send('UniHub Backend is Running'));
+if (!hosted) app.get('/', (req, res) => res.send('UniHub Backend is Running'));
 app.get('/api/health', async (req, res, next) => {
   try {
+    if (hosted) {
+      await query('SELECT 1 AS healthy FROM dual');
+      return res.json({ success: true, database: 'Connected' });
+    }
     const rows = await query(`SELECT (SELECT COUNT(*) FROM students) AS students,
       (SELECT COUNT(*) FROM courses) AS courses,
       (SELECT COUNT(*) FROM attendance) AS attendance_records FROM dual`);
@@ -127,6 +173,20 @@ app.post('/api/auth/login', limitLogin, async (req, res, next) => {
     if (typeof loginName !== 'string' || !loginName.trim() || loginName.length > 100 ||
         typeof password !== 'string' || !password || password.length > 256) {
       return res.status(400).json({ success: false, message: 'Enter a valid login name and password' });
+    }
+    if (hosted) {
+      // Never accept normal Oracle-backed user credentials in public preview.
+      const digest = input => crypto.createHash('sha256').update(input).digest();
+      if (loginName.trim().toLowerCase() !== demoStudent.loginName ||
+          !crypto.timingSafeEqual(digest(password), digest(demoPassword)))
+        return res.status(401).json({ success: false, message: 'Invalid preview login' });
+      purgeExpired();
+      sessions.delete(getToken(req));
+      if (sessions.size >= 1000) return res.status(503).json({ success: false, message: 'Session limit reached' });
+      const token = crypto.randomBytes(32).toString('hex');
+      sessions.set(token, { preview: true, expires: Date.now() + SESSION_MS });
+      res.cookie(COOKIE, token, { ...cookieOptions, maxAge: SESSION_MS });
+      return res.json({ success: true, user: demoStudent });
     }
     const rows = await query(`SELECT user_id, login_name, password_hash, user_role, student_id, faculty_id
       FROM users WHERE login_name = :name AND is_active = 'Y'`, { name: loginName.trim().toLowerCase() });
@@ -161,7 +221,10 @@ function studentGet(path, handler) {
     try { await handler(req, res, req.user.studentId); } catch (error) { next(error); }
   });
 }
-const studentProfileSQL = `SELECT s.student_id, s.institution_enrollment_no, s.student_name,
+const profileFields = hosted
+  ? "'ST001' AS student_id, 'DEMO-001' AS institution_enrollment_no, 'Demo Student' AS student_name"
+  : 's.student_id, s.institution_enrollment_no, s.student_name';
+const studentProfileSQL = `SELECT ${profileFields},
   g.subgroup_code, g.intake_year, p.programme_name, p.programme_id
   FROM students s JOIN subgroups g ON g.subgroup_id = s.subgroup_id
   JOIN programmes p ON p.programme_id = g.programme_id
@@ -216,8 +279,8 @@ studentGet('results', async (req, res, id) => {
 });
 studentGet('timetable', async (req, res, id) => {
   const rows = await query(`SELECT tt.timetable_id, o.term_id, c.course_code, c.course_name,
-    tt.weekday_no, tt.start_minute, tt.end_minute, tt.session_type, tt.room_no,
-    tt.attendance_units, f.faculty_name
+    tt.weekday_no, tt.start_minute, tt.end_minute, tt.session_type, ${hosted ? "'Demo Room' AS room_no" : "tt.room_no"},
+    tt.attendance_units, ${hosted ? "'Demo Instructor' AS faculty_name" : "f.faculty_name"}
     FROM enrollments e JOIN course_offerings o ON o.offering_id = e.offering_id
     JOIN courses c ON c.course_code = o.course_code
     JOIN timetable tt ON tt.offering_id = o.offering_id
@@ -469,11 +532,27 @@ adminRoute('delete', 'faculty/:facultyId', async (req, res) => {
     throw error;
   }
 });
-require('./copilotRoutes').registerCopilot(app, {
+if (!hosted) require('./copilotRoutes').registerCopilot(app, {
     requireAuth,
     requireRole,
     query
 });
+if (hosted) {
+  app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'Unknown API route' }));
+  // Serve only compiled assets, never the repository or arbitrary files from public/.
+  app.use('/assets', express.static(path.join(dist, 'assets'), { index: false, redirect: false }));
+  app.use('/assets', (req, res) => res.sendStatus(404));
+  app.get('/favicon.svg', (req, res) => {
+    const icon = path.join(dist, 'favicon.svg');
+    if (!fs.existsSync(icon)) return res.sendStatus(404);
+    res.sendFile(icon);
+  });
+  app.get(/.*/, (req, res) => {
+    if (path.extname(req.path) && req.path !== '/index.html') return res.sendStatus(404);
+    res.set('Cache-Control', 'no-cache');
+    res.sendFile(path.join(dist, 'index.html'));
+  });
+}
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
   if (error.status === 400 || error.status === 413) return res.status(error.status).json({ success: false, message: 'Invalid request body' });
@@ -486,7 +565,13 @@ async function start() {
   const connection = await getConnection();
   await connection.close();
   console.log('Oracle connection pool ready (min=1, max=4)');
-  const server = app.listen(5000, '127.0.0.1', () => console.log('UniHub server running on port 5000'));
+  if (hosted) {
+    const profile = await query(studentProfileSQL, { id: demoStudent.studentId });
+    if (profile.length !== 1) throw new Error('Missing preview record ST001');
+  }
+  const port = Number(process.env.PORT || 5000);
+  const host = hosted ? '0.0.0.0' : '127.0.0.1';
+  const server = app.listen(port, host, () => console.log('UniHub listening on port', port, hosted ? '(student preview)' : '(local)'));
   let stopping = false;
   function shutdown() {
     if (stopping) return;
