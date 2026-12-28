@@ -224,18 +224,17 @@ function studentGet(path, handler) {
 const profileFields = hosted
   ? "'ST001' AS student_id, 'DEMO-001' AS institution_enrollment_no, 'Demo Student' AS student_name"
   : 's.student_id, s.institution_enrollment_no, s.student_name';
-const previewPrefix = hosted ? 'uhm_' : '';
 const studentProfileSQL = `SELECT ${profileFields},
   g.subgroup_code, g.intake_year, p.programme_name, p.programme_id
-  FROM ${previewPrefix}students s JOIN ${previewPrefix}subgroups g ON g.subgroup_id = s.subgroup_id
-  JOIN ${previewPrefix}programmes p ON p.programme_id = g.programme_id
+  FROM students s JOIN subgroups g ON g.subgroup_id = s.subgroup_id
+  JOIN programmes p ON p.programme_id = g.programme_id
   WHERE s.student_id = :id`;
 const courseSummarySQL = `SELECT enrollment_id, offering_id, term_id, course_code, course_name,
   curriculum_semester, credits, enrollment_status, grade_points, held_units, attended_units,
   absent_units, unrecorded_units, planned_units, attendance_percentage,
   total_assessments, published_assessments, course_max_marks, published_max_marks,
   published_marks, published_percentage, mst_marks, est_marks, quiz_marks, practical_marks, final_marks
-  FROM ${previewPrefix}v_student_course_summary WHERE student_id = :id ORDER BY term_id DESC, course_code`;
+  FROM v_student_course_summary WHERE student_id = :id ORDER BY term_id DESC, course_code`;
 studentGet('profile', async (req, res, id) => {
   const rows = await query(studentProfileSQL, { id });
   if (!rows.length) return res.status(404).json({ success: false, message: 'Student profile not found' });
@@ -247,7 +246,7 @@ studentGet('dashboard', async (req, res, id) => {
   const terms = await query(`SELECT v.term_id, t.academic_year, t.term_name, v.course_count,
     v.registered_credits, v.held_units, v.attended_units, v.unrecorded_units,
     v.overall_attendance, v.graded_credits, v.sgpa
-    FROM ${previewPrefix}v_student_term_summary v JOIN ${previewPrefix}academic_terms t ON t.term_id = v.term_id
+    FROM v_student_term_summary v JOIN academic_terms t ON t.term_id = v.term_id
     WHERE v.student_id = :id ORDER BY t.start_date DESC, v.term_id DESC`, { id });
   const courses = await query(courseSummarySQL, { id });
   res.json({ success: true, data: { profile: profile[0], terms, courses, simulatedAcademicRecords: true } });
@@ -256,25 +255,25 @@ studentGet('courses', async (req, res, id) => {
   const rows = await query(`SELECT v.offering_id, v.term_id, v.course_code, v.course_name,
     v.curriculum_semester, v.credits, v.enrollment_status,
     t.academic_year, t.term_name
-    FROM ${previewPrefix}v_student_course_summary v JOIN ${previewPrefix}academic_terms t ON t.term_id = v.term_id
+    FROM v_student_course_summary v JOIN academic_terms t ON t.term_id = v.term_id
     WHERE v.student_id = :id ORDER BY t.start_date DESC, v.course_code`, { id });
   res.json({ success: true, data: rows });
 });
 studentGet('attendance', async (req, res, id) => {
   const rows = await query(`SELECT offering_id, term_id, course_code, course_name,
     held_units, attended_units, absent_units, unrecorded_units, planned_units, attendance_percentage
-    FROM ${previewPrefix}v_student_course_summary WHERE student_id = :id ORDER BY term_id DESC, course_code`, { id });
+    FROM v_student_course_summary WHERE student_id = :id ORDER BY term_id DESC, course_code`, { id });
   res.json({ success: true, data: rows });
 });
 studentGet('results', async (req, res, id) => {
   const summary = await query(`SELECT offering_id, term_id, course_code, course_name, credits,
     mst_marks, est_marks, quiz_marks, practical_marks, published_marks, published_max_marks,
     published_percentage, final_marks, grade_points
-    FROM ${previewPrefix}v_student_course_summary WHERE student_id = :id ORDER BY term_id DESC, course_code`, { id });
+    FROM v_student_course_summary WHERE student_id = :id ORDER BY term_id DESC, course_code`, { id });
   const assessments = await query(`SELECT offering_id, term_id, course_code, course_name,
     assessment_id, assessment_name, assessment_type, TO_CHAR(assessment_date,'YYYY-MM-DD') AS assessment_date,
     max_marks, marks_obtained, result_status
-    FROM ${previewPrefix}v_student_assessment_detail WHERE student_id = :id
+    FROM v_student_assessment_detail WHERE student_id = :id
     ORDER BY term_id DESC, course_code, assessment_date, assessment_id`, { id });
   res.json({ success: true, data: { summary, assessments } });
 });
@@ -282,10 +281,10 @@ studentGet('timetable', async (req, res, id) => {
   const rows = await query(`SELECT tt.timetable_id, o.term_id, c.course_code, c.course_name,
     tt.weekday_no, tt.start_minute, tt.end_minute, tt.session_type, ${hosted ? "'Demo Room' AS room_no" : "tt.room_no"},
     tt.attendance_units, ${hosted ? "'Demo Instructor' AS faculty_name" : "f.faculty_name"}
-    FROM ${previewPrefix}enrollments e JOIN ${previewPrefix}course_offerings o ON o.offering_id = e.offering_id
-    JOIN ${previewPrefix}courses c ON c.course_code = o.course_code
-    JOIN ${previewPrefix}timetable tt ON tt.offering_id = o.offering_id
-    JOIN ${previewPrefix}faculty f ON f.faculty_id = tt.faculty_id
+    FROM enrollments e JOIN course_offerings o ON o.offering_id = e.offering_id
+    JOIN courses c ON c.course_code = o.course_code
+    JOIN timetable tt ON tt.offering_id = o.offering_id
+    JOIN faculty f ON f.faculty_id = tt.faculty_id
     WHERE e.student_id = :id AND e.enrollment_status <> 'WITHDRAWN'
     ORDER BY o.term_id DESC, tt.weekday_no, tt.start_minute`, { id });
   res.json({ success: true, data: rows });
@@ -311,15 +310,15 @@ app.post('/api/student/attendance-planner', requireAuth, requireRole('STUDENT'),
     }
     const rows = await query(`SELECT offering_id, course_code, course_name, held_units, attended_units,
       unrecorded_units, planned_units, attendance_percentage
-      FROM ${previewPrefix}v_student_course_summary WHERE student_id = :id AND offering_id = :offering`,
+      FROM v_student_course_summary WHERE student_id = :id AND offering_id = :offering`,
       { id: req.user.studentId, offering: offeringId });
     const course = rows[0];
     if (!course) return res.status(404).json({ success: false, message: 'Course offering not found for this student' });
     if (course.UNRECORDED_UNITS > 0) return res.status(409).json({ success: false, message: 'Attendance records are incomplete' });
     if (futureAttended + futureMissed > course.PLANNED_UNITS) return res.status(400).json({ success: false, message: 'Scenario exceeds remaining planned attendance units' });
-    const result = await query(`SELECT ${previewPrefix}fn_project_attendance(:attended, :held, :future_attended, :future_missed) AS projected_percentage,
-      ${previewPrefix}fn_units_to_target(:attended + :future_attended, :held + :future_attended + :future_missed, :target) AS recovery_units,
-      ${previewPrefix}fn_max_miss_units(:attended + :future_attended, :held + :future_attended + :future_missed, :target) AS max_miss_units
+    const result = await query(`SELECT fn_project_attendance(:attended, :held, :future_attended, :future_missed) AS projected_percentage,
+      fn_units_to_target(:attended + :future_attended, :held + :future_attended + :future_missed, :target) AS recovery_units,
+      fn_max_miss_units(:attended + :future_attended, :held + :future_attended + :future_missed, :target) AS max_miss_units
       FROM dual`, { attended: course.ATTENDED_UNITS, held: course.HELD_UNITS,
       future_attended: futureAttended, future_missed: futureMissed, target });
     const plan = result[0];
@@ -568,7 +567,7 @@ async function start() {
   console.log('Oracle connection pool ready (min=1, max=4)');
   if (hosted) {
     const profile = await query(studentProfileSQL, { id: demoStudent.studentId });
-    if (profile.length !== 1) throw new Error('Missing preview record ST001');
+    if (profile.length !== 1 || profile[0].PROGRAMME_ID !== 'MCA') throw new Error('Missing MCA demo profile');
   }
   const port = Number(process.env.PORT || 5000);
   const host = hosted ? '0.0.0.0' : '127.0.0.1';
